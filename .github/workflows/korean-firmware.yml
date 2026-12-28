@@ -1,0 +1,70 @@
+name: Korean StackChan firmware
+
+# ciniml/stackchan-idf 정식 버전을 받아 한글 말풍선과 원하는 목소리로 빌드합니다.
+on:
+  workflow_dispatch:
+    inputs:
+      voice:
+        description: OpenAI 목소리
+        type: choice
+        default: marin
+        options: [marin, cedar, alloy, ash, ballad, coral, echo, sage, shimmer, verse]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: espressif/idf:v5.5.5
+    defaults:
+      run:
+        shell: bash
+    env:
+      BOARD: cores3
+      VOICE: ${{ inputs.voice }}
+    steps:
+      - name: 펌웨어 소스 받기
+        uses: actions/checkout@v4
+        with:
+          repository: ciniml/stackchan-idf
+          ref: v0.14.3
+          submodules: recursive
+          persist-credentials: false
+
+      - name: 빌드 도구 준비
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          apt-get update
+          apt-get install -y --no-install-recommends nodejs
+          tools/apply-m5-patches.sh
+
+      - name: 한글 글꼴과 목소리 적용
+        run: |
+          set -euo pipefail
+          f=components/avatar/balloon.cpp
+          sed -i 's/fonts::lgfxJapanGothic_12/fonts::efontKR_12/; s/fonts::lgfxJapanGothic_24/fonts::efontKR_24/' "$f"
+          sed -i 's/"接続エラー"/"연결 오류"/' main/conversation_task.cpp
+          printf 'CONFIG_STACKCHAN_OPENAI_VOICE="%s"\n' "$VOICE" >> sdkconfig.defaults.local
+          echo "v0.14.3-ko" > version.txt
+          grep -q 'efontKR_24' "$f"
+          grep -q '연결 오류' main/conversation_task.cpp
+
+      - name: 빌드
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          make set-target BOARD="$BOARD"
+          make build BOARD="$BOARD"
+          grep "CONFIG_STACKCHAN_OPENAI_VOICE=\"$VOICE\"" "build-$BOARD/sdkconfig"
+          ls -l "build-$BOARD/stackchan_idf.bin"
+
+      - name: 결과 올리기
+        uses: actions/upload-artifact@v4
+        with:
+          name: stackchan-korean-${{ inputs.voice }}
+          path: build-cores3/stackchan_idf.bin
+          if-no-files-found: error
