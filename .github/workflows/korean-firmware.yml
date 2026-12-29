@@ -2144,6 +2144,210 @@ jobs:
           print("구글 캘린더 기능 적용 완료")
           PYEOF
           python3 /tmp/patch_google.py
+          cat > main/camera_service.cpp <<'CPPEOF'
+          // 찍을 때만 켜는 카메라 (한국어 커스텀 빌드).
+          // 원본은 카메라를 늘 켜 두어 내부 메모리를 차지하고, 대화 연결(TLS)이 메모리 부족으로
+          // 끊겼다. 여기서는 촬영하는 몇 초 동안만 켠다. 대화 연결을 먼저 끊은 뒤 불러야 한다.
+
+          #include "camera_service.hpp"
+
+          #include <sdkconfig.h>
+
+          #include <esp_heap_caps.h>
+          #include <esp_log.h>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+
+          #if CONFIG_STACKCHAN_CAMERA_ENABLED
+          #include <M5Unified.h>
+
+          #include "board/camera_gc0308.hpp"
+          #endif
+
+          namespace stackchan::app::camera_service {
+
+          #if CONFIG_STACKCHAN_CAMERA_ENABLED
+
+          namespace {
+
+          constexpr const char* kTag = "photo";
+
+          bool g_has_camera = false;
+          SharedState* g_state = nullptr;
+
+          // 카메라와 터치/LED/전원 칩이 같은 배선(I2C)을 쓰므로, 켜고 끄는 동안 다른 태스크를 멈춘다.
+          struct QuiesceGuard {
+              QuiesceGuard()
+              {
+                  g_state->i2c_quiesce.store(true, std::memory_order_release);
+                  vTaskDelay(pdMS_TO_TICKS(200));
+              }
+              ~QuiesceGuard()
+              {
+                  // 카메라가 쓰던 I2C 를 원래 주인에게 돌려준다.
+                  m5::In_I2C.release();
+                  m5::In_I2C.begin();
+                  g_state->i2c_quiesce.store(false, std::memory_order_release);
+              }
+          };
+
+          void log_heap(const char* when)
+          {
+              ESP_LOGI(kTag, "%s: INT free=%u largest=%u", when,
+                       static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                       static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+          }
+
+          } // namespace
+
+          void init_resident(stackchan::board::Board& board)
+          {
+              g_has_camera = stackchan::board::profile_for(board.kind()).has_camera;
+          }
+
+          void register_sinks(SharedState& state) { g_state = &state; }
+
+          bool take_photo(std::vector<std::uint8_t>& out, std::size_t& w, std::size_t& h)
+          {
+              if (!g_has_camera || g_state == nullptr) return false;
+              const QuiesceGuard quiesce;
+              stackchan::board::CameraGc0308 camera;
+              bool on = false;
+              for (int attempt = 0; attempt < 4 && !on; ++attempt) {
+                  if (attempt > 0) vTaskDelay(pdMS_TO_TICKS(300));
+                  log_heap("camera on");
+                  const auto r = camera.begin(stackchan::board::CameraPixelFormat::Rgb565,
+                                              stackchan::board::CameraFrameSize::Vga);
+                  on = static_cast<bool>(r);
+                  if (!on) ESP_LOGW(kTag, "camera init failed: %d", static_cast<int>(r.error()));
+              }
+              if (!on) return false;
+
+              // 막 켜진 카메라는 어둡거나 색이 틀어져 있다. 밝기를 맞출 때까지 앞의 사진들은 버린다.
+              for (int i = 0; i < 12; ++i) {
+                  (void)camera.capture();
+              }
+              bool ok = false;
+              for (int i = 0; i < 2 && !ok; ++i) {
+                  auto frame = camera.capture();
+                  if (frame) {
+                      out.assign(frame->data(), frame->data() + frame->size());
+                      w = frame->width();
+                      h = frame->height();
+                      ok = true;
+                  }
+              }
+              (void)camera.end();
+              log_heap("camera off");
+              return ok;
+          }
+
+          #else // !CONFIG_STACKCHAN_CAMERA_ENABLED
+
+          void init_resident(stackchan::board::Board& /*board*/) {}
+          void register_sinks(SharedState& /*state*/) {}
+          bool take_photo(std::vector<std::uint8_t>&, std::size_t&, std::size_t&) { return false; }
+
+          #endif
+
+          } // namespace stackchan::app::camera_service
+          CPPEOF
+          cat > /tmp/patch_memory.py <<'PYEOF'
+          import sys
+
+          def edit(path, pairs):
+              s = open(path, encoding="utf-8").read()
+              for old, new in pairs:
+                  if s.count(old) != 1:
+                      sys.exit(f"{path}: 바꿀 위치를 찾지 못했습니다: {old[:60]!r} ({s.count(old)})")
+                  s = s.replace(old, new)
+              open(path, "w", encoding="utf-8").write(s)
+
+          edit("components/conversation/openai_realtime_client.cpp", [
+              ('        ESP_LOGI(kTag, "session.update sent (%u tools)", static_cast<unsigned>(config_.tools.size()));\n',
+               '        ESP_LOGI(kTag, "session.update sent (%u tools)", static_cast<unsigned>(config_.tools.size()));\n'
+               '        // 서버에 보낸 뒤에는 필요 없다. 짧은 글자들이 내부 메모리에 남지 않게 비운다.\n'
+               '        std::vector<ToolDefinition>().swap(config_.tools);\n'
+               '        std::string().swap(config_.instructions);\n')])
+
+          edit("components/wifi_config_service/include/wifi_config_service/google_api.hpp", [
+              ('''    if (xTaskCreate(&job_task, "google", 8192, &job, 4, nullptr) == pdPASS) return true;
+              job.psram_stack = true;
+              return xTaskCreatePinnedToCoreWithCaps(&job_task, "google", 10240, &job, 4, nullptr, 0,
+                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
+          ''',
+               '''    // 대화 연결이 내부 메모리를 써야 하므로 PSRAM 스택을 쓴다.
+              job.psram_stack = true;
+              return xTaskCreatePinnedToCoreWithCaps(&job_task, "google", 12288, &job, 4, nullptr, 0,
+                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
+          ''')])
+
+          edit("main/conversation_task.cpp", [
+              ('''            vTaskDelay(pdMS_TO_TICKS(5000));
+                      flush_events();
+                      connect();
+                  }
+          ''',
+               '''            vTaskDelay(pdMS_TO_TICKS(5000));
+                      flush_events();
+                      // 원본은 여기서 한 번만 더 해 보고 포기했다. 될 때까지 다시 시도한다.
+                      while (!connect()) {
+                          if (state_.audio_stream_active.load(std::memory_order_acquire)) return;
+                          vTaskDelay(pdMS_TO_TICKS(10000));
+                          flush_events();
+                      }
+                  }
+          '''),
+              ('''    void run_photo(const std::string& call_id)
+              {''',
+               '''    // 카메라와 대화 연결이 함께 쓰기에는 내부 메모리가 모자라서, 잠깐 연결을 끊고 찍은 뒤 다시 연결한다.
+              void run_photo(const std::string& /*call_id*/)
+              {'''),
+              ("        const bool ok = photo_task::shoot();\n",
+               '''        client_->stop();
+                  vTaskDelay(pdMS_TO_TICKS(700));
+                  flush_events();
+                  pending_chunks_.clear();
+                  assistant_pcm_.clear();
+                  assistant_text_.clear();
+                  audio_complete_ = false;
+                  tool_pending_ = false;
+                  const bool ok = photo_task::shoot();
+          '''),
+              ('''        submit_result(call_id, ok ? R"({"ok":true,"note":"사진을 찍어 화면에 보여줬고 사진첩에 넣었다"})"
+                                            : R"({"ok":false,"error":"카메라가 응답하지 않아 찍지 못했다"})");
+                  thinking_since_ms_ = now_ms();
+          ''',
+               '''        notice_ = ok ? "[로봇 카메라] 사용자가 부탁한 사진을 방금 찍어서 화면에 보여줬고 사진첩에 넣었다. "
+                                 "한 문장으로 짧게 알려줘. 사진 내용은 모르니 지어내지 말고, 도구를 호출하지 마."
+                               : "[로봇 카메라] 사용자가 사진을 부탁했지만 카메라가 응답하지 않아 찍지 못했다. "
+                                 "한 문장으로 짧게 알려줘. 도구를 호출하지 마.";
+                  if (provider_ != config::Provider::OpenAi) notice_.clear();
+                  if (!connect()) recover_after_error();
+          '''),
+              ("        // 소리는 이미 울렸고, 연결된 뒤 목소리로 알릴 차례\n",
+               '''        // 사진을 찍고 다시 연결됐으면 결과를 말로 알린다.
+                  if (local_ == Local::Listening && !notice_.empty()) {
+                      std::string text;
+                      text.swap(notice_);
+                      M5.Mic.end();
+                      if (client_->announce(text)) {
+                          thinking_since_ms_ = now_ms();
+                          set_local(Local::Thinking);
+                      } else {
+                          enter_listening();
+                      }
+                      return true;
+                  }
+                  // 소리는 이미 울렸고, 연결된 뒤 목소리로 알릴 차례
+          '''),
+              ("    bool resume_sleep_{false};  // 알린 뒤 다시 대기모드로\n",
+               "    bool resume_sleep_{false};  // 알린 뒤 다시 대기모드로\n"
+               "    std::string notice_;        // 다시 연결된 뒤 AI 가 말할 내용\n"),
+          ])
+          print("메모리 절약 적용 완료")
+          PYEOF
+          python3 /tmp/patch_memory.py
 
       - name: 글꼴과 목소리 적용
         run: |
