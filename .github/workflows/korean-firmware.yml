@@ -1,6 +1,6 @@
 name: Korean StackChan firmware
 
-# ciniml/stackchan-idf 정식 버전을 받아 한글 말풍선, 목소리, 대기모드(이름 불러 깨우기), 사진 찍기, 알림, 구글 캘린더를 넣어 빌드합니다.
+# ciniml/stackchan-idf 정식 버전을 받아 한글 말풍선, 목소리, 대기모드(이름 불러 깨우기), 사진 찍기, 알림, 구글 캘린더, 춤을 넣어 빌드합니다.
 # 글꼴 출처: Google Fonts (SIL Open Font License)
 on:
   workflow_dispatch:
@@ -207,7 +207,7 @@ jobs:
           apt-get install -y --no-install-recommends nodejs
           tools/apply-m5-patches.sh
 
-      - name: 대기모드, 사진, 알림, 캘린더 기능 넣기
+      - name: 대기모드, 사진, 알림, 캘린더, 춤 기능 넣기
         run: |
           set -euo pipefail
           cat > main/wake_word.hpp <<'CPPEOF'
@@ -835,6 +835,82 @@ jobs:
           };
 
           } // namespace stackchan::app::reminders
+          CPPEOF
+          cat > main/dance_moves.hpp <<'CPPEOF'
+          // "10초 동안 춤 춰줘" 동작과 박자 (한국어 커스텀 빌드).
+          // 고개 범위(좌우 ±40도, 상하 -10~25도)보다 여유 있게 움직인다.
+          #pragma once
+
+          #include <algorithm>
+          #include <cmath>
+          #include <cstddef>
+          #include <cstdint>
+          #include <string>
+
+          #include <cJSON.h>
+
+          namespace stackchan::app::dance_moves {
+
+          inline constexpr std::uint32_t kHalfBeatMs = 240; // 반 박자 (분당 125박)
+          inline constexpr std::uint32_t kFinaleMs = 1000;  // 마지막 포즈
+
+          struct Pose {
+              float yaw;
+              float pitch;
+              std::uint16_t move_ms;
+          };
+
+          // 여덟 박자짜리 동작 네 가지를 차례로 돌린다. beat 은 0부터 세는 박자 번호.
+          inline Pose pose_at(std::uint32_t beat)
+          {
+              constexpr std::uint16_t kFull = 400;
+              static constexpr Pose kMoves[4][8] = {
+                  // 좌우로 흔들흔들, 뒤로 갈수록 고개를 들면서
+                  {{-26, 4, kFull}, {26, 4, kFull}, {-26, 8, kFull}, {26, 8, kFull},
+                   {-26, 14, kFull}, {26, 14, kFull}, {-26, 18, kFull}, {26, 18, kFull}},
+                  // 위아래로 끄덕끄덕, 왼쪽 가운데 오른쪽
+                  {{-18, 19, kFull}, {-18, -4, kFull}, {0, 19, kFull}, {0, -4, kFull},
+                   {18, 19, kFull}, {18, -4, kFull}, {0, 19, kFull}, {0, -4, kFull}},
+                  // 크게 원 그리기
+                  {{-24, 8, kFull}, {0, 20, kFull}, {24, 8, kFull}, {0, -5, kFull},
+                   {-24, 8, kFull}, {0, 20, kFull}, {24, 8, kFull}, {0, -5, kFull}},
+                  // 대각선으로 콕콕
+                  {{-24, 18, kFull}, {24, -3, kFull}, {-24, 18, kFull}, {24, -3, kFull},
+                   {24, 18, kFull}, {-24, -3, kFull}, {24, 18, kFull}, {-24, -3, kFull}},
+              };
+              return kMoves[(beat / 8) % 4][beat % 8];
+          }
+
+          // 직접 만든 짧은 멜로디. 0 은 쉼표. 반 박자마다 한 칸.
+          inline float melody_at(std::uint32_t half)
+          {
+              constexpr float C5 = 523.25f, D5 = 587.33f, E5 = 659.26f, G5 = 783.99f, A5 = 880.0f, C6 = 1046.5f;
+              static constexpr float kNotes[32] = {
+                  E5, 0,  G5, A5, 0,  G5, E5, 0,  D5, 0,  E5, G5, 0,  E5, D5, 0,
+                  C5, 0,  E5, G5, 0,  A5, C6, 0,  A5, G5, E5, 0,  D5, E5, C5, 0,
+              };
+              return kNotes[half % 32];
+          }
+
+          // 박자마다 울리는 낮은 "쿵"
+          inline float bass_at(std::uint32_t beat)
+          {
+              static constexpr float kBass[4] = {261.63f, 220.0f, 293.66f, 196.0f};
+              return kBass[(beat / 4) % 4];
+          }
+
+          // AI 가 준 초를 3~30 사이로 맞춘다. 없거나 이상하면 10초.
+          inline std::uint32_t duration_ms(const std::string& args)
+          {
+              cJSON* root = cJSON_Parse(args.c_str());
+              const cJSON* s = cJSON_GetObjectItemCaseSensitive(root, "seconds");
+              double v = cJSON_IsNumber(s) && std::isfinite(s->valuedouble) ? s->valuedouble : 10.0;
+              cJSON_Delete(root);
+              v = std::clamp(v, 3.0, 30.0);
+              return static_cast<std::uint32_t>(v * 1000.0);
+          }
+
+          } // namespace stackchan::app::dance_moves
           CPPEOF
           cat > main/clock_logic.hpp <<'CPPEOF'
           // 날짜와 시각 계산, 일정 추가 확인 절차 (한국어 커스텀 빌드).
@@ -2348,6 +2424,155 @@ jobs:
           print("메모리 절약 적용 완료")
           PYEOF
           python3 /tmp/patch_memory.py
+          cat > /tmp/patch_dance.py <<'PYEOF'
+          import sys
+
+          def edit(path, pairs):
+              s = open(path, encoding="utf-8").read()
+              for old, new in pairs:
+                  if s.count(old) != 1:
+                      sys.exit(f"{path}: 바꿀 위치를 찾지 못했습니다: {old[:60]!r} ({s.count(old)})")
+                  s = s.replace(old, new)
+              open(path, "w", encoding="utf-8").write(s)
+
+          edit("main/conversation_task.cpp", [
+              ('#include "clock_logic.hpp"\n', '#include "clock_logic.hpp"\n#include "dance_moves.hpp"\n'),
+              ("conv::ToolDefinition make_take_photo_tool()\n{",
+               'conv::ToolDefinition make_dance_tool()\n{\n'
+               '    return conv::ToolDefinition{\n'
+               '        .name = "dance",\n'
+               '        .description = "음악에 맞춰 고개를 좌우, 상하로 움직이며 춤을 춘다. 춤춰 달라고 할 때 쓴다.",\n'
+               '        .parameters_json = R"({"type":"object","properties":{)"\n'
+               '                           R"("seconds":{"type":"number","description":"춤출 시간(초). 3~30. 말하지 않았으면 10"}},)"\n'
+               '                           R"("required":["seconds"]})",\n'
+               '    };\n}\n\nconv::ToolDefinition make_take_photo_tool()\n{'),
+              ("            cfg.tools.push_back(make_take_photo_tool());\n",
+               "            cfg.tools.push_back(make_take_photo_tool());\n"
+               "            cfg.tools.push_back(make_dance_tool());\n"
+               '            cfg.instructions += "\\n춤춰 달라고 하면 말로만 하지 말고 반드시 dance 도구를 바로 호출해. "\n'
+               '                                "춤이 끝난 뒤에 한 문장으로 짧게 말해.";\n'),
+              ("        if (google_job_) google_job_->stale = true; // 이전 대화의 요청 결과는 버린다\n",
+               "        if (google_job_) google_job_->stale = true; // 이전 대화의 요청 결과는 버린다\n"
+               "        dance_call_id_.clear();\n"),
+              ("    void service_state()\n    {\n        service_google();\n",
+               "    void service_state()\n    {\n        service_google();\n"
+               "        // 말하는 중이면 말이 끝난 뒤에 춘다.\n"
+               "        if (!dance_call_id_.empty() &&\n"
+               "            (local_ == Local::Listening || (local_ == Local::Thinking && assistant_pcm_.empty()))) {\n"
+               "            run_dance();\n"
+               "            return;\n"
+               "        }\n"),
+              ("    void start_speaking()\n    {\n",
+               "    void start_speaking()\n    {\n        if (dancing_) return; // 춤추는 동안에는 말하지 않는다\n"),
+              ("    void enter_listening()\n    {\n",
+               '''    // 박자에 맞춰 고개를 움직인다. 머리를 꾹 누르면 멈춘다.
+              void run_dance()
+              {
+                  namespace dm = dance_moves;
+                  std::string call_id;
+                  call_id.swap(dance_call_id_);
+                  const std::uint32_t total = dance_ms_;
+                  ESP_LOGI(kTag, "dancing for %u ms", static_cast<unsigned>(total));
+                  M5.Mic.end();
+                  vTaskDelay(kI2sSettle);
+                  set_local(Local::Thinking);
+                  dancing_ = true;
+                  auto& servo = state_.servo;
+                  servo.dance_active.store(true, std::memory_order_relaxed); // 소리가 나는 동안에도 움직이게
+                  state_.face.expression.store(static_cast<int>(avatar::Expression::Happy), std::memory_order_relaxed);
+                  state_.set_balloon_text("둠칫 두둠칫~", /*hold_ms=*/total);
+
+                  const std::uint32_t start = now_ms();
+                  const std::uint32_t moves_end = total > dm::kFinaleMs ? total - dm::kFinaleMs : 0;
+                  std::uint32_t last_half = UINT32_MAX;
+                  bool stopped = false;
+                  while (now_ms() - start < moves_end) {
+                      const std::uint32_t half = (now_ms() - start) / dm::kHalfBeatMs;
+                      if (half != last_half) {
+                          last_half = half;
+                          if (half % 2 == 0) {
+                              const dm::Pose p = dm::pose_at(half / 2);
+                              servo.move_time_ms.store(p.move_ms, std::memory_order_relaxed);
+                              servo.target_yaw_deg.store(p.yaw, std::memory_order_relaxed);
+                              servo.target_pitch_deg.store(p.pitch, std::memory_order_relaxed);
+                              M5.Speaker.tone(dm::bass_at(half / 2), 110, /*channel=*/1);
+                          }
+                          const float hz = dm::melody_at(half);
+                          if (hz > 0.0f) M5.Speaker.tone(hz, 190, /*channel=*/0);
+                          state_.face.mouth_open.store(hz > 0.0f ? 0.5f : 0.0f, std::memory_order_relaxed);
+                      }
+                      drain_events(); // 연결 상태는 계속 살핀다
+                      if (local_ != Local::Thinking) break; // 연결이 끊겨 다시 연결하는 중
+                      if (now_ms() - start > 1000 && touch_ != nullptr && touch_->read().firmly_touched()) {
+                          stopped = true;
+                          break;
+                      }
+                      vTaskDelay(pdMS_TO_TICKS(10));
+                  }
+
+                  // 가운데로 돌아와 마무리
+                  servo.move_time_ms.store(500, std::memory_order_relaxed);
+                  servo.target_yaw_deg.store(0.0f, std::memory_order_relaxed);
+                  servo.target_pitch_deg.store(10.0f, std::memory_order_relaxed);
+                  if (local_ == Local::Thinking && !stopped) {
+                      state_.face.mouth_open.store(0.7f, std::memory_order_relaxed);
+                      M5.Speaker.tone(783.99f, 130, /*channel=*/0);
+                      vTaskDelay(pdMS_TO_TICKS(160));
+                      M5.Speaker.tone(1046.5f, 350, /*channel=*/0);
+                  }
+                  vTaskDelay(pdMS_TO_TICKS(700));
+                  state_.face.mouth_open.store(0.0f, std::memory_order_relaxed);
+                  servo.move_time_ms.store(0, std::memory_order_relaxed);
+                  servo.dance_active.store(false, std::memory_order_relaxed);
+                  dancing_ = false;
+                  if (local_ != Local::Thinking) return;
+                  M5.Speaker.end();
+                  vTaskDelay(kI2sSettle);
+
+                  // AI 가 다른 답을 만드는 중이면 잠깐 기다린다.
+                  for (int i = 0; i < 300 && client_->response_active() && local_ == Local::Thinking; ++i) {
+                      vTaskDelay(pdMS_TO_TICKS(10));
+                      drain_events();
+                  }
+                  thinking_since_ms_ = now_ms();
+                  if (local_ != Local::Thinking) return;
+                  // 춤추는 동안 도착한 말은 버리고, 춤이 끝난 뒤의 답만 말한다.
+                  pending_chunks_.clear();
+                  assistant_pcm_.clear();
+                  assistant_text_.clear();
+                  audio_complete_ = false;
+                  submit_result(call_id, stopped ? R"({"ok":true,"note":"사용자가 머리를 만져서 춤을 멈췄다"})"
+                                                 : R"({"ok":true,"note":"춤을 다 췄다"})");
+              }
+
+              void enter_listening()
+              {
+                  if (dancing_) return;
+          '''),
+              ('        if (call.name == "take_photo") {\n            if (local_ == Local::Speaking || !assistant_pcm_.empty()) {\n',
+               '''        if (call.name == "dance" && !dancing_ && state_.servo.enabled.load(std::memory_order_relaxed)) {
+                      dance_call_id_ = call.call_id; // service_state 가 곧 시작한다
+                      dance_ms_ = dance_moves::duration_ms(call.arguments_json);
+                      tool_pending_ = true;
+                      return;
+                  }
+                  if (call.name == "take_photo") {
+                      if (dancing_ || local_ == Local::Speaking || !assistant_pcm_.empty()) {
+          '''),
+              ('        } else if (call.name == "get_time") {\n',
+               '        } else if (call.name == "dance") {\n'
+               '            result = dancing_ ? R"({"ok":false,"error":"이미 춤추는 중이다"})"\n'
+               '                              : R"({"ok":false,"error":"고개 모터가 꺼져 있다. 로봇 화면의 조작 탭에서 켜야 한다"})";\n'
+               '        } else if (call.name == "get_time") {\n'),
+              ("    std::string notice_;        // 다시 연결된 뒤 AI 가 말할 내용\n",
+               "    std::string notice_;        // 다시 연결된 뒤 AI 가 말할 내용\n"
+               "    std::string dance_call_id_; // 곧 시작할 춤\n"
+               "    std::uint32_t dance_ms_{10000};\n"
+               "    bool dancing_{false};\n"),
+          ])
+          print("춤 기능 적용 완료")
+          PYEOF
+          python3 /tmp/patch_dance.py
 
       - name: 글꼴과 목소리 적용
         run: |
