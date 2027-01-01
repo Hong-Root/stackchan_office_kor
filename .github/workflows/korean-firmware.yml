@@ -8,7 +8,7 @@ on:
       voice:
         description: OpenAI 목소리
         type: choice
-        default: sage
+        default: shimmer
         options: [marin, cedar, alloy, ash, ballad, coral, echo, sage, shimmer, verse]
       model:
         description: 대화 AI 모델 (mini 는 요금이 더 쌈)
@@ -18,7 +18,7 @@ on:
       font:
         description: 말풍선 글꼴
         type: choice
-        default: 주아
+        default: 나눔펜
         options: [주아, 해바라기, 도현, 큐트, 개구, 나눔펜, 하이멜로디, 고운돋움]
       wake_name:
         description: 대기모드에서 깨우는 이름
@@ -27,8 +27,8 @@ on:
       camera:
         description: 카메라 (연결 오류가 잦으면 끄기)
         type: choice
-        default: 켜기
-        options: [켜기, 끄기]
+        default: 끄기
+        options: [끄기, 켜기]
 
 permissions:
   contents: read
@@ -2393,6 +2393,8 @@ jobs:
                       return react_;
                   }
                   if (d.near()) near_ms_ = now;
+                  // 고개를 작게 흔드는 동안 바뀐 값은 손을 흔든 것으로 세지 않는다.
+                  if (react_ == React::Shy && now - since_ < 1500) d.clear_swings();
                   if (react_ == React::Wave) {
                       // 고개를 돌리면 센서 값도 흔들린다. 가만히 있는 손에 끝없이 반응하지 않게 8초에서 끊는다.
                       const bool stopped = now - d.last_swing_ms() >= 1100 && now - since_ >= 1500;
@@ -2456,18 +2458,13 @@ jobs:
               return i < previous ? i : i + 1;
           }
 
-          // 손을 한 번 움직일 때마다 고개를 어디로 돌릴지. 좌우 두 번, 상하 두 번을 되풀이한다.
-          struct Pose {
-              float yaw, pitch, gaze_h, gaze_v;
-          };
-          inline Pose wave_pose(unsigned step)
-          {
-              static constexpr Pose kPoses[8] = {{-18, 8, -4, 0}, {18, 8, 4, 0}, {-18, 8, -4, 0}, {18, 8, 4, 0},
-                                                 {0, 17, 0, -3},  {0, 0, 0, 3},  {0, 17, 0, -3},  {0, 0, 0, 3}};
-              return kPoses[step % 8];
-          }
-          // 손을 빨리 흔들면 고개도 빨리
-          inline std::uint16_t wave_move_ms(std::uint32_t interval) { return static_cast<std::uint16_t>(std::clamp<std::uint32_t>(interval, 200, 500)); }
+          // 하트가 나오는 동안 기분 좋게 고개를 살짝 좌우로. 손을 빨리 흔들수록 조금 더 빨리 움직인다.
+          inline constexpr float kSwayDeg = 8.0f;
+          // 손을 가까이 대면 부끄러운 듯 고개를 작게 두 번 흔들고 제자리로 온다.
+          inline constexpr float kShyDeg[] = {-5.0f, 5.0f, -5.0f, 5.0f, 0.0f};
+          inline constexpr unsigned kShySteps = sizeof(kShyDeg) / sizeof(kShyDeg[0]);
+          inline constexpr std::uint16_t kShyStepMs = 260;
+          inline std::uint16_t sway_ms(std::uint32_t interval) { return static_cast<std::uint16_t>(std::clamp<std::uint32_t>(interval * 2, 450, 750)); }
 
           // ---- 설정 페이지 -------------------------------------------------------------
           inline std::string status_json()
@@ -4630,21 +4627,29 @@ jobs:
                       finish(state, now);
                       if (react != hand::React::None) begin(state, react);
                   }
-                  if (react == hand::React::Wave && detector_.swings() != seen_swings_) { // 손이 움직일 때마다 고개도 한 번
-                      seen_swings_ = detector_.swings();
-                      const auto pose = hand::wave_pose(step_++);
-                      state.face.gaze_target_h.store(pose.gaze_h, std::memory_order_relaxed);
-                      state.face.gaze_target_v.store(pose.gaze_v, std::memory_order_relaxed);
+                  if (react == hand::React::Wave && (step_ == 0 || now - sway_at_ms_ >= sway_ms_)) { // 살짝 좌우로
+                      sway_at_ms_ = now;
+                      sway_ms_ = hand::sway_ms(detector_.swing_interval());
+                      const float side = (step_++ % 2) == 0 ? -1.0f : 1.0f;
+                      state.face.gaze_target_h.store(3.0f * side, std::memory_order_relaxed);
                       if (move_head) {
                           if (!moved_) {
                               moved_ = true;
                               home_yaw_ = state.servo.target_yaw_deg.load(std::memory_order_relaxed);
-                              home_pitch_ = state.servo.target_pitch_deg.load(std::memory_order_relaxed);
                           }
-                          state.servo.move_time_ms.store(hand::wave_move_ms(detector_.swing_interval()), std::memory_order_relaxed);
-                          state.servo.target_yaw_deg.store(pose.yaw, std::memory_order_relaxed);
-                          state.servo.target_pitch_deg.store(pose.pitch, std::memory_order_relaxed);
+                          state.servo.move_time_ms.store(sway_ms_, std::memory_order_relaxed);
+                          state.servo.target_yaw_deg.store(home_yaw_ + hand::kSwayDeg * side, std::memory_order_relaxed);
                       }
+                  }
+                  if (react == hand::React::Shy && move_head && step_ < hand::kShySteps &&
+                      (step_ == 0 || now - sway_at_ms_ >= hand::kShyStepMs)) { // 부끄러운 듯 작게 두 번
+                      sway_at_ms_ = now;
+                      if (!moved_) {
+                          moved_ = true;
+                          home_yaw_ = state.servo.target_yaw_deg.load(std::memory_order_relaxed);
+                      }
+                      state.servo.move_time_ms.store(hand::kShyStepMs - 20, std::memory_order_relaxed);
+                      state.servo.target_yaw_deg.store(home_yaw_ + hand::kShyDeg[step_++], std::memory_order_relaxed);
                   }
                   if (settling_ && now - settle_ms_ >= 600) { // 제자리로 돌아왔으면 보통 속도로
                       settling_ = false;
@@ -4657,6 +4662,7 @@ jobs:
               void begin(SharedState& state, hand::React react)
               {
                   shown_ = react;
+                  step_ = 0;
                   previous_ = state.face.expression.load(std::memory_order_relaxed);
                   mine_ = static_cast<int>(react == hand::React::Wave ? avatar::Expression::Happy : avatar::Expression::Neutral);
                   state.face.expression.store(mine_, std::memory_order_relaxed);
@@ -4670,8 +4676,6 @@ jobs:
                       }
                   } else { // 흔들기: 하트를 띄우고 고개를 움직인다
                       state.face.hearts.store(true, std::memory_order_relaxed);
-                      step_ = 0;
-                      seen_swings_ = detector_.swings() - 1; // 바로 첫 동작을 한다
                   }
                   hand::g_last.store(react == hand::React::Shy ? 1 : 2, std::memory_order_relaxed);
                   ESP_LOGI(kTag, "hand: %s", react == hand::React::Shy ? "near" : "wave");
@@ -4692,7 +4696,6 @@ jobs:
                       if (state.servo.dance_active.load(std::memory_order_relaxed)) return; // 춤이 고개를 쓰는 중
                       state.servo.move_time_ms.store(500, std::memory_order_relaxed);
                       state.servo.target_yaw_deg.store(home_yaw_, std::memory_order_relaxed);
-                      state.servo.target_pitch_deg.store(home_pitch_, std::memory_order_relaxed);
                       settling_ = true;
                       settle_ms_ = now;
                   }
@@ -4702,10 +4705,11 @@ jobs:
               hand::Reaction reaction_;
               hand::React shown_{hand::React::None};
               int previous_{0}, mine_{0};
-              unsigned step_{0}, seen_swings_{0}, cheer_{hand::kCheerCount};
+              unsigned step_{0}, cheer_{hand::kCheerCount};
               bool moved_{false}, settling_{false};
-              float home_yaw_{0}, home_pitch_{0};
-              std::uint32_t settle_ms_{0};
+              float home_yaw_{0};
+              std::uint32_t settle_ms_{0}, sway_at_ms_{0};
+              std::uint16_t sway_ms_{0};
               bool ok_{false}, warned_{false};
               std::uint32_t checked_ms_{0}, read_ms_{0};
           };
@@ -4801,11 +4805,14 @@ jobs:
           ])
 
           edit("main/demo_loop.cpp", [
+              ("#include <wifi_config_service/hand_store.hpp>\n",
+               "#include <wifi_config_service/hand_store.hpp>\n#include <wifi_config_service/listen_store.hpp>\n"),
               ("                               (!conv_active || conv_idle) && !audio_streaming &&\n",
                "                               (!conv_active || conv_idle || voice_off) && !audio_streaming &&\n"),
               ("                               /*move_head=*/!external_servo_control)) {\n",
                "                               // 음성 중단 중에는 모터 소리가 말소리로 들리지 않게 고개는 두고 얼굴만 바꾼다.\n"
-               "                               /*move_head=*/!external_servo_control && !voice_off)) {\n"),
+               "                               /*move_head=*/!external_servo_control &&\n"
+               "                                   (!voice_off || listen::mode() == listen::Mode::Full))) {\n"),
               ("        // 손 인식: 조용히 듣고 있을 때만",
                "        const bool voice_off = g_state->conv.voice_off.load(std::memory_order_relaxed);\n"
                "        // 손 인식: 조용히 듣고 있을 때만"),
@@ -4871,8 +4878,15 @@ jobs:
               {
                   state_.conv.voice_off.store(true, std::memory_order_relaxed);
                   state_.face.expression.store(static_cast<int>(avatar::Expression::Neutral), std::memory_order_relaxed);
-                  state_.servo.target_pitch_deg.store(5.0f, std::memory_order_relaxed);
+                  bow();
                   voice_off_hint();
+              }
+
+              // 대기모드나 음성 중단 중에는 고개를 살짝 숙인다. 깨어나면 wake_up 이 다시 든다.
+              void bow()
+              {
+                  state_.servo.target_yaw_deg.store(0.0f, std::memory_order_relaxed);
+                  state_.servo.target_pitch_deg.store(-8.0f, std::memory_order_relaxed);
               }
 
               void voice_off_hint()
@@ -4961,12 +4975,14 @@ jobs:
           '''),
               ('        state_.set_balloon_text("네! 일어났어요", /*hold_ms=*/2500);\n',
                '        state_.set_balloon_text(was_off ? "음성을 켰어요!" : "네! 일어났어요", /*hold_ms=*/2500);\n'),
+              ("        state_.servo.target_yaw_deg.store(0.0f, std::memory_order_relaxed);\n"
+               "        state_.servo.target_pitch_deg.store(-5.0f, std::memory_order_relaxed);\n", "        bow();\n"),
               # 음성 중단 중의 알림은 소리와 말풍선으로만 한다.
               ("        if (provider_ == config::Provider::OpenAi) {\n            announce_ +=",
                "        const bool voice_off = from == Local::Sleeping && listen::mode() != listen::Mode::On;\n"
                "        if (provider_ == config::Provider::OpenAi && !voice_off) {\n            announce_ +="),
               ("            if (announce_.empty()) {\n                start_sleep_mic();\n",
-               "            if (voice_off || announce_.empty()) {\n                start_sleep_mic();\n"),
+               "            if (voice_off || announce_.empty()) {\n                bow(); // 벨이 울리는 동안 들었던 고개를 다시 숙인다\n                start_sleep_mic();\n"),
               ('        } else if (call.name == "go_to_sleep") {\n',
                '''        } else if (call.name == "voice_off") {
                       cJSON* root = cJSON_Parse(call.arguments_json.c_str());
