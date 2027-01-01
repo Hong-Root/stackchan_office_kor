@@ -2308,6 +2308,9 @@ jobs:
               // 가까워졌다 멀어지기를 짧은 시간에 두 번 이상 했는가
               bool waving(std::uint32_t now) const { return swings_since(now, 2400) >= 4; }
               void clear_swings() { times_.fill(0); }
+              unsigned swings() const { return swings_; }                 // 지금까지 방향이 바뀐 횟수
+              std::uint32_t last_swing_ms() const { return last_ms_; }
+              std::uint32_t swing_interval() const { return interval_; }  // 마지막 두 번 사이의 시간
               int base() const { return static_cast<int>(base_); }
 
           private:
@@ -2332,6 +2335,9 @@ jobs:
                   ext_ = v;
                   times_[next_] = now == 0 ? 1 : now;
                   next_ = (next_ + 1) % times_.size();
+                  interval_ = now - last_ms_;
+                  last_ms_ = now;
+                  ++swings_;
               }
               int swings_since(std::uint32_t now, std::uint32_t span) const
               {
@@ -2345,6 +2351,8 @@ jobs:
               std::uint32_t near_since_{0};
               std::array<std::uint32_t, 8> times_{};
               std::size_t next_{0};
+              unsigned swings_{0};
+              std::uint32_t last_ms_{0}, interval_{0};
           };
 
           // 어떤 반응을 보여줄지 정한다.
@@ -2352,38 +2360,65 @@ jobs:
 
           class Reaction {
           public:
-              React update(const Detector& d, std::uint32_t now, bool allowed)
+              React update(Detector& d, std::uint32_t now, bool allowed)
               {
                   if (!d.near()) shy_blocked_ = false;
+                  if (resting_ && now - rest_ms_ >= 1500) resting_ = false;
+                  // 고개가 제자리로 돌아오는 동안 바뀐 값은 손짓으로 세지 않는다.
+                  if (resting_) d.clear_swings();
                   if (!allowed) {
+                      if (react_ == React::Wave) rest(d, now);
                       react_ = React::None;
                       return react_;
                   }
                   if (d.near()) near_ms_ = now;
-                  if (d.waving(now)) { // 흔드는 동안은 계속 이어진다
-                      if (react_ != React::Wave) since_ = now;
+                  if (react_ == React::Wave) {
+                      // 고개를 돌리면 센서 값도 흔들린다. 가만히 있는 손에 끝없이 반응하지 않게 8초에서 끊는다.
+                      const bool stopped = now - d.last_swing_ms() >= 1100 && now - since_ >= 1500;
+                      if (stopped || now - since_ >= 8000) {
+                          react_ = React::None;
+                          rest(d, now);
+                      }
+                  } else if (!resting_ && d.waving(now)) {
                       react_ = React::Wave;
-                      wave_ms_ = now;
-                      shy_blocked_ = true; // 흔들고 나서 손을 한 번 떼야 부끄러워한다
-                  } else if (react_ == React::Wave) {
-                      if (now - since_ >= 2100 && now - wave_ms_ >= 300) react_ = React::None;
+                      since_ = now;
                   } else if (react_ == React::Shy) {
                       const bool gone = now - near_ms_ > 900 && now - since_ > 1800;
                       if (gone || now - since_ > 10000) react_ = React::None;
-                  } else if (d.holding(now) && !shy_blocked_) {
+                  } else if (!resting_ && d.holding(now) && !shy_blocked_) {
                       react_ = React::Shy;
                       since_ = now;
                       shy_blocked_ = true;
                   }
                   return react_;
               }
-              std::uint32_t since() const { return since_; }
 
           private:
+              void rest(Detector& d, std::uint32_t now)
+              {
+                  resting_ = true;
+                  rest_ms_ = now;
+                  d.clear_swings();
+                  shy_blocked_ = true; // 흔들고 나서 손을 한 번 떼야 부끄러워한다
+              }
+
               React react_{React::None};
-              std::uint32_t since_{0}, near_ms_{0}, wave_ms_{0};
-              bool shy_blocked_{false};
+              std::uint32_t since_{0}, near_ms_{0}, rest_ms_{0};
+              bool shy_blocked_{false}, resting_{false};
           };
+
+          // 손을 한 번 움직일 때마다 고개를 어디로 돌릴지. 좌우 두 번, 상하 두 번을 되풀이한다.
+          struct Pose {
+              float yaw, pitch, gaze_h, gaze_v;
+          };
+          inline Pose wave_pose(unsigned step)
+          {
+              static constexpr Pose kPoses[8] = {{-18, 8, -4, 0}, {18, 8, 4, 0}, {-18, 8, -4, 0}, {18, 8, 4, 0},
+                                                 {0, 17, 0, -3},  {0, 0, 0, 3},  {0, 17, 0, -3},  {0, 0, 0, 3}};
+              return kPoses[step % 8];
+          }
+          // 손을 빨리 흔들면 고개도 빨리
+          inline std::uint16_t wave_move_ms(std::uint32_t interval) { return static_cast<std::uint16_t>(std::clamp<std::uint32_t>(interval, 200, 500)); }
 
           // ---- 설정 페이지 -------------------------------------------------------------
           inline std::string status_json()
@@ -4329,7 +4364,8 @@ jobs:
           edit("main/shared_state.hpp", [
               ("        std::atomic<float> gaze_target_v{0.0f};\n",
                "        std::atomic<float> gaze_target_v{0.0f};\n"
-               "        std::atomic<bool> shy{false}; // 볼을 빨갛게 그린다\n"),
+               "        std::atomic<bool> shy{false};    // 볼을 빨갛게 그린다\n"
+               "        std::atomic<bool> hearts{false}; // 하트를 띄운다\n"),
           ])
 
           edit("main/render_task.cpp", [
@@ -4356,20 +4392,55 @@ jobs:
               }
           }
 
+          // 아래에서 위로 떠오르는 하트
+          void draw_hearts(RichCanvas& canvas, std::int32_t w, std::int32_t h, std::uint32_t t)
+          {
+              const std::uint16_t colors[2] = {canvas.color565(255, 70, 110), canvas.color565(255, 140, 180)};
+              constexpr int kX[6] = {30, 290, 62, 258, 20, 300};
+              constexpr int kR[6] = {9, 8, 6, 7, 6, 9};
+              constexpr std::uint32_t kLife = 1800;
+              for (int i = 0; i < 6; ++i) {
+                  const std::uint32_t age = t + static_cast<std::uint32_t>(i) * 300;
+                  if (age < kLife) continue; // 처음에는 하나씩 나온다
+                  const float p = static_cast<float>(age % kLife) / static_cast<float>(kLife);
+                  const float grow = p < 0.15f ? p / 0.15f : p > 0.8f ? (1.0f - p) / 0.2f : 1.0f; // 커졌다가 작아지며 사라진다
+                  const int r = static_cast<int>(static_cast<float>(kR[i] * w) / 320.0f * grow + 0.5f);
+                  if (r < 2) continue;
+                  const int x = static_cast<int>(kX[i] * w / 320) + static_cast<int>(5.0f * std::sin(p * 9.0f + static_cast<float>(i)));
+                  const int y = static_cast<int>(static_cast<float>(h) * (0.72f - 0.58f * p));
+                  const std::uint16_t c = colors[i % 2];
+                  canvas.begin_group(x - r * 2 - 1, y - r * 2, r * 4 + 3, r * 4 + 2);
+                  canvas.fillCircle(x - r + 1, y - r / 2, r, c);
+                  canvas.fillCircle(x + r - 1, y - r / 2, r, c);
+                  canvas.fillTriangle(x - r * 2 + 1, y, x + r * 2 - 1, y, x, y + r * 2, c);
+                  canvas.end_group();
+              }
+          }
+
           void render_task_entry(void* arg)
           '''),
-              ("    bool last_muted = false;\n", "    bool last_muted = false;\n    bool last_shy = false;\n"),
+              ("    bool last_muted = false;\n", "    bool last_muted = false;\n    bool last_shy = false;\n    bool last_hearts = false;\n    std::uint32_t hearts_since = 0;\n"),
               ("        const int expr = args.state->face.expression.load(std::memory_order_relaxed);\n",
                "        const bool shy_now = state->face.shy.load(std::memory_order_relaxed);\n"
                "        if (shy_now != last_shy) {\n"
                "            last_shy = shy_now;\n"
                "            avatar.request_full_repaint();\n"
+               "        }\n"
+               "        const bool hearts_now = state->face.hearts.load(std::memory_order_relaxed);\n"
+               "        if (hearts_now != last_hearts) {\n"
+               "            last_hearts = hearts_now;\n"
+               "            hearts_since = now_ms;\n"
+               "            avatar.request_full_repaint();\n"
                "        }\n\n"
                "        const int expr = args.state->face.expression.load(std::memory_order_relaxed);\n"),
               ("        // Battery gauge overlay. Live from SharedState.\n",
-               "        if (shy_now) draw_shy_cheeks(canvas, canvas_w, canvas_h);\n\n"
+               "        if (shy_now) draw_shy_cheeks(canvas, canvas_w, canvas_h);\n"
+               "        if (hearts_now) draw_hearts(canvas, canvas_w, canvas_h, now_ms - hearts_since);\n\n"
                "        // Battery gauge overlay. Live from SharedState.\n"),
           ])
+
+          s = open("main/render_task.cpp", encoding="utf-8").read()
+          open("main/render_task.cpp", "w", encoding="utf-8").write("#include <cmath>\n" + s)
 
           s = open("main/demo_loop.cpp", encoding="utf-8").read()
           s = "#include <wifi_config_service/hand_store.hpp>\n" + s
@@ -4395,7 +4466,7 @@ jobs:
           class HandReaction {
           public:
               // 반응을 보여주는 중이면 true
-              bool tick(SharedState& state, std::uint32_t now, bool allowed)
+              bool tick(SharedState& state, std::uint32_t now, bool allowed, bool move_head)
               {
                   const int threshold = hand::kLevels[hand::level()].threshold;
                   if (now - checked_ms_ >= 5000 || checked_ms_ == 0) { // 카메라를 쓴 뒤 꺼져 있으면 다시 켠다
@@ -4417,12 +4488,28 @@ jobs:
                   }
                   const auto react = reaction_.update(detector_, now, allowed && ok_ && threshold > 0);
                   if (react != shown_) {
-                      finish(state);
+                      finish(state, now);
                       if (react != hand::React::None) begin(state, react);
                   }
-                  if (react == hand::React::Wave) { // 눈을 좌우로
-                      const float t = static_cast<float>(now - reaction_.since()) / 700.0f;
-                      state.face.gaze_target_h.store(5.0f * std::sin(t * 6.2831853f), std::memory_order_relaxed);
+                  if (react == hand::React::Wave && detector_.swings() != seen_swings_) { // 손이 움직일 때마다 고개도 한 번
+                      seen_swings_ = detector_.swings();
+                      const auto pose = hand::wave_pose(step_++);
+                      state.face.gaze_target_h.store(pose.gaze_h, std::memory_order_relaxed);
+                      state.face.gaze_target_v.store(pose.gaze_v, std::memory_order_relaxed);
+                      if (move_head) {
+                          if (!moved_) {
+                              moved_ = true;
+                              home_yaw_ = state.servo.target_yaw_deg.load(std::memory_order_relaxed);
+                              home_pitch_ = state.servo.target_pitch_deg.load(std::memory_order_relaxed);
+                          }
+                          state.servo.move_time_ms.store(hand::wave_move_ms(detector_.swing_interval()), std::memory_order_relaxed);
+                          state.servo.target_yaw_deg.store(pose.yaw, std::memory_order_relaxed);
+                          state.servo.target_pitch_deg.store(pose.pitch, std::memory_order_relaxed);
+                      }
+                  }
+                  if (settling_ && now - settle_ms_ >= 600) { // 제자리로 돌아왔으면 보통 속도로
+                      settling_ = false;
+                      if (!state.servo.dance_active.load(std::memory_order_relaxed)) state.servo.move_time_ms.store(0, std::memory_order_relaxed);
                   }
                   return react != hand::React::None;
               }
@@ -4432,42 +4519,62 @@ jobs:
               {
                   shown_ = react;
                   previous_ = state.face.expression.load(std::memory_order_relaxed);
-                  // 눈을 감는 표정이면 눈동자가 안 보이므로 기본 표정으로 바꾼다.
-                  state.face.expression.store(static_cast<int>(avatar::Expression::Neutral), std::memory_order_relaxed);
+                  mine_ = static_cast<int>(react == hand::React::Wave ? avatar::Expression::Happy : avatar::Expression::Neutral);
+                  state.face.expression.store(mine_, std::memory_order_relaxed);
                   if (react == hand::React::Shy) { // 볼을 붉히고 눈을 피한다
                       state.face.shy.store(true, std::memory_order_relaxed);
                       state.face.gaze_target_h.store(-2.5f, std::memory_order_relaxed);
                       state.face.gaze_target_v.store(2.0f, std::memory_order_relaxed);
+                  } else { // 흔들기: 하트를 띄우고 고개를 움직인다
+                      state.face.hearts.store(true, std::memory_order_relaxed);
+                      step_ = 0;
+                      seen_swings_ = detector_.swings() - 1; // 바로 첫 동작을 한다
                   }
                   hand::g_last.store(react == hand::React::Shy ? 1 : 2, std::memory_order_relaxed);
                   ESP_LOGI(kTag, "hand: %s", react == hand::React::Shy ? "near" : "wave");
               }
-              void finish(SharedState& state)
+              void finish(SharedState& state, std::uint32_t now)
               {
                   if (shown_ == hand::React::None) return;
                   shown_ = hand::React::None;
                   state.face.shy.store(false, std::memory_order_relaxed);
+                  state.face.hearts.store(false, std::memory_order_relaxed);
                   state.face.gaze_target_h.store(0.0f, std::memory_order_relaxed);
                   state.face.gaze_target_v.store(0.0f, std::memory_order_relaxed);
                   // 그 사이 대화 쪽에서 표정을 바꿨으면 건드리지 않는다.
-                  int mine = static_cast<int>(avatar::Expression::Neutral);
+                  int mine = mine_;
                   state.face.expression.compare_exchange_strong(mine, previous_, std::memory_order_relaxed);
+                  if (moved_) { // 고개를 제자리로
+                      moved_ = false;
+                      if (state.servo.dance_active.load(std::memory_order_relaxed)) return; // 춤이 고개를 쓰는 중
+                      state.servo.move_time_ms.store(500, std::memory_order_relaxed);
+                      state.servo.target_yaw_deg.store(home_yaw_, std::memory_order_relaxed);
+                      state.servo.target_pitch_deg.store(home_pitch_, std::memory_order_relaxed);
+                      settling_ = true;
+                      settle_ms_ = now;
+                  }
               }
 
               hand::Detector detector_;
               hand::Reaction reaction_;
               hand::React shown_{hand::React::None};
-              int previous_{0};
+              int previous_{0}, mine_{0};
+              unsigned step_{0}, seen_swings_{0};
+              bool moved_{false}, settling_{false};
+              float home_yaw_{0}, home_pitch_{0};
+              std::uint32_t settle_ms_{0};
               bool ok_{false}, warned_{false};
               std::uint32_t checked_ms_{0}, read_ms_{0};
           };
           '''),
               ("    std::uint32_t next_shake_ms = 0;\n", "    std::uint32_t next_shake_ms = 0;\n    static HandReaction hand_reaction;\n"),
               ("        // While a BLE audio stream is playing, the streamer owns the speaker\n",
-               "        // 손 인식: 조용히 듣고 있을 때만 반응한다. 반응하는 동안은 고개를 돌리지 않는다.\n"
+               "        // 손 인식: 조용히 듣고 있을 때만 반응한다. 반응하는 동안은 다른 고개 움직임을 쉬게 한다.\n"
                "        if (hand_reaction.tick(*g_state, now_ms,\n"
                "                               (!conv_active || conv_idle) && !audio_streaming &&\n"
-               "                                   !g_state->servo.dance_active.load(std::memory_order_relaxed))) {\n"
+               "                                   !g_state->servo.dance_active.load(std::memory_order_relaxed),\n"
+               "                               /*move_head=*/!external_servo_control)) {\n"
+               "            next_shake_ms = std::max(next_shake_ms, now_ms + 1500); // 고개 움직임을 흔들림으로 착각하지 않게\n"
                "            next_pose_ms = std::max(next_pose_ms, now_ms + 1500);\n"
                "            next_expression_ms = std::max(next_expression_ms, now_ms + 1500);\n"
                "        }\n\n"
