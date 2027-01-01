@@ -2407,6 +2407,34 @@ jobs:
               bool shy_blocked_{false}, resting_{false};
           };
 
+          // 손을 가까이 대면 말풍선에 보여줄 말. 소리는 내지 않는다.
+          inline constexpr const char* kCheers[] = {
+              "행복해!",
+              "기분 최고야!",
+              "반가워!",
+              "와, 따뜻해!",
+              "네가 와서 좋아!",
+              "오늘도 힘내!",
+              "정말 잘하고 있어!",
+              "두근두근~",
+              "너 진짜 멋져!",
+              "같이 있어서 좋아!",
+              "고마워!",
+              "좋은 일이 생길 거야!",
+              "헤헤, 신난다!",
+              "언제나 응원해!",
+              "웃는 얼굴이 최고야!",
+              "조금 부끄러워~",
+          };
+          inline constexpr unsigned kCheerCount = sizeof(kCheers) / sizeof(kCheers[0]);
+          // 바로 전에 보여준 말은 다시 고르지 않는다. 처음에는 previous 에 kCheerCount 를 넣는다.
+          inline unsigned pick_cheer(unsigned random, unsigned previous)
+          {
+              if (previous >= kCheerCount) return random % kCheerCount;
+              const unsigned i = random % (kCheerCount - 1);
+              return i < previous ? i : i + 1;
+          }
+
           // 손을 한 번 움직일 때마다 고개를 어디로 돌릴지. 좌우 두 번, 상하 두 번을 되풀이한다.
           struct Pose {
               float yaw, pitch, gaze_h, gaze_v;
@@ -4525,6 +4553,10 @@ jobs:
                       state.face.shy.store(true, std::memory_order_relaxed);
                       state.face.gaze_target_h.store(-2.5f, std::memory_order_relaxed);
                       state.face.gaze_target_v.store(2.0f, std::memory_order_relaxed);
+                      if (!state.balloon_visible()) { // 메시지나 알림 말풍선은 덮어쓰지 않는다
+                          cheer_ = hand::pick_cheer(esp_random(), cheer_);
+                          state.set_balloon_text(hand::kCheers[cheer_], /*hold_ms=*/3000);
+                      }
                   } else { // 흔들기: 하트를 띄우고 고개를 움직인다
                       state.face.hearts.store(true, std::memory_order_relaxed);
                       step_ = 0;
@@ -4559,7 +4591,7 @@ jobs:
               hand::Reaction reaction_;
               hand::React shown_{hand::React::None};
               int previous_{0}, mine_{0};
-              unsigned step_{0}, seen_swings_{0};
+              unsigned step_{0}, seen_swings_{0}, cheer_{hand::kCheerCount};
               bool moved_{false}, settling_{false};
               float home_yaw_{0}, home_pitch_{0};
               std::uint32_t settle_ms_{0};
