@@ -2554,6 +2554,8 @@ jobs:
               std::string s;
               for (const char c : text) {
                   if (static_cast<unsigned char>(c) >= 0x80) s.push_back(c);
+                  else if (c >= 'A' && c <= 'Z') s.push_back(static_cast<char>(c - 'A' + 'a'));
+                  else if (c >= 'a' && c <= 'z') s.push_back(c);
               }
               const auto any = [&s](std::initializer_list<const char*> words) {
                   for (const char* w : words) {
@@ -2561,7 +2563,9 @@ jobs:
                   }
                   return false;
               };
-              if (any({"켜지마", "켜지말", "중단", "꺼", "끄"})) return false;
+              if (any({"켜지마", "켜지말", "중단", "꺼", "끄", "off", "오프"})) return false;
+              // "음성 ON" 은 "음성 온" 으로 받아 적힐 수도 있다.
+              if (any({"음성on", "음성을on", "음성온", "음성을온", "보이스on", "보이스온", "voiceon"})) return true;
               return any({"음성", "목소리", "마이크", "대화"}) && any({"켜", "켰", "껴", "시작", "재개", "다시", "연결"});
           }
 
@@ -4830,7 +4834,7 @@ jobs:
                'conv::ToolDefinition make_voice_off_tool()\n{\n'
                '    return conv::ToolDefinition{\n'
                '        .name = "voice_off",\n'
-               '        .description = "음성 대화를 중단하고 OpenAI 연결을 끊는다. 사용자가 음성을 중단해 달라, 음성을 꺼 달라, 통신을 끊어 달라고 할 때만 호출한다. "\n'
+               '        .description = "음성 대화를 중단하고 OpenAI 연결을 끊는다. 사용자가 음성 OFF(오프), 음성을 꺼줘, 음성을 중단해줘, 통신을 끊어줘라고 할 때만 호출한다. "\n'
                '                       "지금 하는 말만 멈추라는 뜻이면 호출하지 않는다.",\n'
                '        .parameters_json = R"({"type":"object","properties":{)"\n'
                '                           R"("complete":{"type":"boolean","description":"완전히 꺼 달라, 마이크도 꺼 달라고 했을 때만 true"}},)"\n'
@@ -4839,7 +4843,7 @@ jobs:
               ("            cfg.tools.push_back(make_go_to_sleep_tool());\n",
                "            cfg.tools.push_back(make_go_to_sleep_tool());\n"
                "            cfg.tools.push_back(make_voice_off_tool());\n"
-               '            cfg.instructions += "\\n사용자가 음성을 중단하거나 꺼 달라고 하면 반드시 voice_off 도구를 호출하고, 그 다음 결과에 적힌 다시 켜는 방법을 "\n'
+               '            cfg.instructions += "\\n사용자가 음성 OFF, 음성 오프, 음성을 꺼줘, 음성을 중단해줘 중 하나를 말하면 되묻지 말고 반드시 voice_off 도구를 호출하고, 그 다음 결과에 적힌 다시 켜는 방법을 "\n'
                '                                "한 문장으로 짧게 알려줘. 도구를 호출하지 않고 말로만 중단한다고 하지 마.";\n'),
               # 전원을 켰을 때와 BLE 소리 재생이 끝났을 때도 중단 상태를 지킨다.
               ("        if (!connect()) {\n            ESP_LOGE(kTag, \"initial connect failed; conversation disabled\");\n",
@@ -4991,7 +4995,7 @@ jobs:
                       voice_off_pending_ = complete ? listen::Mode::Full : listen::Mode::Word;
                       sleep_pending_ = true;
                       result = complete ? R"({"ok":true,"note":"이 말이 끝나면 완전히 꺼진다. 다시 켜려면 머리 가운데를 3초 누르면 된다"})"
-                                        : R"({"ok":true,"note":"이 말이 끝나면 음성이 중단된다. 다시 켜려면 '음성을 켜줘'라고 말하면 된다"})";
+                                        : R"({"ok":true,"note":"이 말이 끝나면 음성이 중단된다. 다시 켜려면 '음성을 켜줘'나 '음성 온'이라고 말하면 된다"})";
                   } else if (call.name == "go_to_sleep") {
           '''),
               ("    bool sleep_pending_{false}; // 인사가 끝나면 대기모드로\n",
@@ -5140,6 +5144,51 @@ jobs:
           print("새 대화 모델 적용 완료")
           PYEOF
           python3 /tmp/patch_model.py
+          cat > /tmp/patch_pet.py <<'PYEOF'
+          import sys
+
+          def edit(path, pairs):
+              s = open(path, encoding="utf-8").read()
+              for old, new in pairs:
+                  if s.count(old) != 1:
+                      sys.exit(f"{path}: 바꿀 위치를 찾지 못했습니다: {old[:60]!r} ({s.count(old)})")
+                  s = s.replace(old, new)
+              open(path, "w", encoding="utf-8").write(s)
+
+          edit("main/demo_loop.cpp", [
+              # 살살 쓰다듬어도 알아챈다. 세 곳이 동시에 닿은 것(손바닥을 얹거나 전파 잡음)은 쓰다듬기가 아니다.
+              ("    constexpr std::uint8_t kStrokePeakIntensity = 3;\n",
+               "    constexpr std::uint8_t kStrokePeakIntensity = 1; // 살살 만져도 인정한다\n"
+               "    constexpr std::uint32_t kStrokeMinSpreadMs = 100; // 세 곳이 이만큼은 차례로 닿아야 한다\n"),
+              ('''                const bool fwd = a <= b && b <= c && a < c;   // front→middle→back
+                          const bool rev = a >= b && b >= c && a > c;   // back→middle→front
+                          stroke_complete = fwd || rev;
+          ''', '''                stroke_complete = std::max({a, b, c}) - std::min({a, b, c}) >= kStrokeMinSpreadMs;
+          '''),
+              # 쓰다듬으면 위아래로 끄덕인다.
+              ("                const float prev_yaw = g_state->servo.target_yaw_deg.load(std::memory_order_relaxed);\n",
+               "                const float prev_pitch = g_state->servo.target_pitch_deg.load(std::memory_order_relaxed);\n"),
+              ('''                    constexpr float kWobbleDeg = 8.0f;
+                              constexpr std::uint32_t kHalfPeriodMs = 160;
+          ''', '''                    constexpr float kNodDeg = 7.0f;
+                              constexpr std::uint32_t kHalfPeriodMs = 200;
+                              // 위아래 어느 쪽도 움직일 수 있는 범위를 넘지 않게 가운데를 잡는다.
+                              const float center = std::max(kPitchMinDeg + kNodDeg, std::min(prev_pitch, kPitchMaxDeg - kNodDeg));
+          '''),
+              ("                        g_state->servo.target_yaw_deg.store(-kWobbleDeg, std::memory_order_relaxed);\n",
+               "                        g_state->servo.target_pitch_deg.store(center - kNodDeg, std::memory_order_relaxed);\n"),
+              ("                        g_state->servo.target_yaw_deg.store(+kWobbleDeg, std::memory_order_relaxed);\n",
+               "                        g_state->servo.target_pitch_deg.store(center + kNodDeg, std::memory_order_relaxed);\n"),
+              ("                    g_state->servo.target_yaw_deg.store(prev_yaw, std::memory_order_relaxed);\n",
+               "                    g_state->servo.target_pitch_deg.store(prev_pitch, std::memory_order_relaxed);\n"),
+              # 머리를 만지러 가는 손을 흔드는 손으로 착각하지 않게 한다.
+              ("                               (!conv_active || conv_idle || voice_off) && !audio_streaming &&\n",
+               "                               (!conv_active || conv_idle || voice_off) && !audio_streaming &&\n"
+               "                                   (stroke_active_ms == 0 || now_ms - stroke_active_ms > 800) && // 머리를 만지는 중이 아닐 때\n"),
+          ])
+          print("쓰다듬기 적용 완료")
+          PYEOF
+          python3 /tmp/patch_pet.py
 
       - name: 글꼴과 목소리 적용
         run: |
