@@ -1,6 +1,6 @@
 name: Korean StackChan firmware
 
-# ciniml/stackchan-idf 정식 버전을 받아 한글 말풍선, 목소리, 대기모드(이름 불러 깨우기), 사진 찍기, 알림, 구글 캘린더, 춤, 로봇끼리 메시지, 뉴스 찾기, 손 인식을 넣어 빌드합니다.
+# ciniml/stackchan-idf 정식 버전을 받아 한글 말풍선, 목소리, 대기모드(이름 불러 깨우기), 사진 찍기, 알림, 구글 캘린더, 춤, 로봇끼리 메시지, 뉴스 찾기, 손 인식, 음성 켜기/중단을 넣어 빌드합니다.
 # 글꼴 출처: Google Fonts (SIL Open Font License)
 on:
   workflow_dispatch:
@@ -10,6 +10,11 @@ on:
         type: choice
         default: sage
         options: [marin, cedar, alloy, ash, ballad, coral, echo, sage, shimmer, verse]
+      model:
+        description: 대화 AI 모델 (mini 는 요금이 더 쌈)
+        type: choice
+        default: gpt-realtime-2.1-mini
+        options: [gpt-realtime-2.1-mini, gpt-realtime-2.1]
       font:
         description: 말풍선 글꼴
         type: choice
@@ -182,6 +187,7 @@ jobs:
     env:
       BOARD: cores3
       VOICE: ${{ inputs.voice }}
+      MODEL: ${{ inputs.model }}
       WAKE_NAME: ${{ inputs.wake_name }}
       CAMERA: ${{ inputs.camera == '끄기' && 'n' || 'y' }}
     steps:
@@ -2291,6 +2297,9 @@ jobs:
                   else if (static_cast<float>(v) - base_ < t * 0.5f) base_ += (static_cast<float>(v) - base_) * 0.02f;
                   const float delta = static_cast<float>(v) - base_;
 
+                  recent_[recent_next_] = v;
+                  recent_next_ = (recent_next_ + 1) % recent_.size();
+
                   const bool was = near_;
                   near_ = near_ ? delta >= t * 0.5f : delta >= t;
                   if (near_ && !was) near_since_ = now;
@@ -2304,9 +2313,13 @@ jobs:
 
               bool near() const { return near_; }
               // 가까이 온 채로 잠깐 머물렀는가
-              bool holding(std::uint32_t now) const { return near_ && now - near_since_ >= 700 && swings_since(now, 700) <= 1; }
-              // 가까워졌다 멀어지기를 짧은 시간에 두 번 이상 했는가
-              bool waving(std::uint32_t now) const { return swings_since(now, 2400) >= 4; }
+              // 손이 멈춘 것이 보이면 0.3초 만에, 조금 떨리면 0.7초 뒤에 알아챈다.
+              bool holding(std::uint32_t now) const
+              {
+                  return near_ && swings_since(now, 700) <= 1 && now - near_since_ >= (steady() ? 300u : 700u);
+              }
+              // 가까워졌다 멀어지기를 되풀이하는가 (두 번째로 다가올 때 알아챈다)
+              bool waving(std::uint32_t now) const { return swings_since(now, 2000) >= 3; }
               void clear_swings() { times_.fill(0); }
               unsigned swings() const { return swings_; }                 // 지금까지 방향이 바뀐 횟수
               std::uint32_t last_swing_ms() const { return last_ms_; }
@@ -2314,6 +2327,12 @@ jobs:
               int base() const { return static_cast<int>(base_); }
 
           private:
+              // 최근 0.25초 동안 값이 크게 변하지 않았으면 손이 멈춘 것이다.
+              bool steady() const
+              {
+                  const auto [low, high] = std::minmax_element(recent_.begin(), recent_.end());
+                  return static_cast<float>(*high - *low) <= std::max(12.0f, (static_cast<float>(*high) - base_) * 0.2f);
+              }
               void track_swing(int v, std::uint32_t now, float t)
               {
                   if (up_) {
@@ -2351,6 +2370,8 @@ jobs:
               std::uint32_t near_since_{0};
               std::array<std::uint32_t, 8> times_{};
               std::size_t next_{0};
+              std::array<int, 5> recent_{};
+              std::size_t recent_next_{0};
               unsigned swings_{0};
               std::uint32_t last_ms_{0}, interval_{0};
           };
@@ -2480,6 +2501,96 @@ jobs:
           }
 
           } // namespace stackchan::hand
+          CPPEOF
+          cat > components/wifi_config_service/include/wifi_config_service/listen_store.hpp <<'CPPEOF'
+          // 음성 켜기/중단 (한국어 커스텀 빌드). 전원을 껐다 켜도 마지막 상태를 지킨다.
+          #pragma once
+
+          #include <atomic>
+          #include <cstdint>
+          #include <initializer_list>
+          #include <string>
+          #include <string_view>
+
+          #include <nvs.h>
+
+          namespace stackchan::listen {
+
+          // On   : 평소처럼 대화한다.
+          // Word : 대화 연결을 끊는다. 짧은 한마디만 글자로 바꿔 "음성을 켜줘" 인지 확인한다.
+          // Full : 마이크까지 끈다. OpenAI 로 아무것도 보내지 않는다.
+          enum class Mode : int { On = 0, Word = 1, Full = 2 };
+
+          inline std::atomic<int> g_mode{-1};
+          inline std::atomic<int> g_request{-1}; // 설정 페이지에서 고른 값. 대화 태스크가 가져간다
+
+          // 처음 부를 때 플래시를 읽으므로 내부 메모리 스택을 쓰는 태스크에서만 부른다.
+          inline Mode mode()
+          {
+              int v = g_mode.load(std::memory_order_relaxed);
+              if (v < 0) {
+                  v = 0;
+                  nvs_handle_t h{};
+                  if (nvs_open("klisten", NVS_READONLY, &h) == ESP_OK) {
+                      std::uint8_t saved = 0;
+                      if (nvs_get_u8(h, "mode", &saved) == ESP_OK && saved <= 2) v = saved;
+                      nvs_close(h);
+                  }
+                  g_mode.store(v, std::memory_order_relaxed);
+              }
+              return static_cast<Mode>(v);
+          }
+
+          inline void set_mode(Mode m)
+          {
+              if (mode() == m) return;
+              g_mode.store(static_cast<int>(m), std::memory_order_relaxed);
+              nvs_handle_t h{};
+              if (nvs_open("klisten", NVS_READWRITE, &h) != ESP_OK) return;
+              if (nvs_set_u8(h, "mode", static_cast<std::uint8_t>(m)) == ESP_OK) (void)nvs_commit(h);
+              nvs_close(h);
+          }
+
+          // "음성을 켜줘" 인가. 띄어쓰기와 문장부호는 무시한다.
+          inline bool is_turn_on(std::string_view text)
+          {
+              std::string s;
+              for (const char c : text) {
+                  if (static_cast<unsigned char>(c) >= 0x80) s.push_back(c);
+              }
+              const auto any = [&s](std::initializer_list<const char*> words) {
+                  for (const char* w : words) {
+                      if (s.find(w) != std::string::npos) return true;
+                  }
+                  return false;
+              };
+              if (any({"켜지마", "켜지말", "중단", "꺼", "끄"})) return false;
+              return any({"음성", "목소리", "마이크", "대화"}) && any({"켜", "켰", "껴", "시작", "재개", "다시", "연결"});
+          }
+
+          inline int parse(const std::string& s) { return s.size() == 1 && s[0] >= '0' && s[0] <= '2' ? s[0] - '0' : -1; }
+
+          inline std::string page()
+          {
+              static constexpr const char* kNames[3] = {"음성 켜기", "음성 중단 (\"음성을 켜줘\"로 다시 켜기)", "완전히 끄기 (마이크도 끔)"};
+              std::string h =
+                  "<!DOCTYPE html><html lang=\"ko\"><head><meta charset=\"utf-8\">"
+                  "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>스택찬 음성</title>"
+                  "<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:20px;background:#fff7ee;color:#3a2a2a;line-height:1.5}"
+                  "button{display:block;width:100%;margin:8px 0;padding:14px 16px;font-size:17px;text-align:left;border:2px solid #b9a58f;border-radius:10px;background:#fff;color:#3a2a2a}"
+                  "button[aria-pressed=true]{border-color:#c2410c;background:#c2410c;color:#fff}#m{min-height:1.5em;font-weight:600}</style></head><body>"
+                  "<h1>음성</h1><p><b>음성 중단</b>은 대화를 끊고, 짧은 말소리만 OpenAI에 보내 \"음성을 켜줘\"인지 확인해요. "
+                  "<b>완전히 끄기</b>는 OpenAI로 아무것도 보내지 않아요. 머리 가운데를 3초 누르거나 여기서 켤 수 있어요.</p><div id=\"m\" role=\"status\"></div>";
+              for (int i = 0; i < 3; ++i) {
+                  h += "<button data-v=\"" + std::to_string(i) + "\" aria-pressed=\"" + (i == static_cast<int>(mode()) ? "true" : "false") + "\">" + kNames[i] + "</button>";
+              }
+              h += "<script>const m=document.getElementById('m'),b=[...document.querySelectorAll('button')];"
+                   "b.forEach(x=>x.onclick=async()=>{m.textContent='바꾸는 중...';try{const r=await fetch('/listen',{method:'POST',headers:{'X-Stackchan':'1'},body:x.dataset.v});"
+                   "m.textContent=await r.text();if(r.ok)b.forEach(y=>y.setAttribute('aria-pressed',y===x));}catch(e){m.textContent='로봇에 연결하지 못했어요.';}});</script></body></html>";
+              return h;
+          }
+
+          } // namespace stackchan::listen
           CPPEOF
           cat > /tmp/patch.py <<'PYEOF'
           import os, re, sys
@@ -4615,6 +4726,404 @@ jobs:
           print("손 인식 적용 완료")
           PYEOF
           python3 /tmp/patch_hand.py
+          cat > /tmp/patch_listen.py <<'PYEOF'
+          import re, sys
+
+          def edit(path, pairs):
+              s = open(path, encoding="utf-8").read()
+              for old, new in pairs:
+                  if s.count(old) != 1:
+                      sys.exit(f"{path}: 바꿀 위치를 찾지 못했습니다: {old[:60]!r} ({s.count(old)})")
+                  s = s.replace(old, new)
+              open(path, "w", encoding="utf-8").write(s)
+
+          edit("components/wifi_config_service/http_handlers.cpp", [
+              ("#include <wifi_config_service/hand_store.hpp>\n",
+               "#include <wifi_config_service/hand_store.hpp>\n#include <wifi_config_service/listen_store.hpp>\n"),
+              ("// GET /photo — 사진첩",
+               '''// GET/POST /listen — 음성 켜기, 중단, 완전히 끄기
+          esp_err_t handle_listen_page(httpd_req_t* req)
+          {
+              if (!require_auth(req)) return ESP_OK;
+              const std::string html = stackchan::listen::page();
+              httpd_resp_set_type(req, "text/html; charset=utf-8");
+              httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+              return httpd_resp_send(req, html.data(), static_cast<ssize_t>(html.size()));
+          }
+
+          esp_err_t handle_listen_save(httpd_req_t* req)
+          {
+              if (!require_auth(req) || !google_request_ok(req)) return ESP_OK;
+              std::string v;
+              if (read_body_str(req, v, 8) != ESP_OK) return ESP_OK; // 오류 응답은 이미 보냈다
+              const int mode = stackchan::listen::parse(v);
+              if (mode < 0) return send_error(req, "400 Bad Request", "모르는 값이에요.");
+              stackchan::listen::g_request.store(mode, std::memory_order_release);
+              return send_text(req, mode == 0 ? "곧 음성을 켤게요." : "곧 음성을 중단할게요. 말하는 중이면 끝난 뒤에 바뀌어요.");
+          }
+
+          // GET /photo — 사진첩'''),
+              ('    add(server, "/voice",               HTTP_GET,  handle_voice_page);\n',
+               '    add(server, "/voice",               HTTP_GET,  handle_voice_page);\n'
+               '    add(server, "/listen",              HTTP_GET,  handle_listen_page);\n'
+               '    add(server, "/listen",              HTTP_POST, handle_listen_save);\n'),
+          ])
+
+          edit("main/shared_state.hpp", [
+              ("        std::atomic<bool> yielded_i2s{false};\n",
+               "        std::atomic<bool> yielded_i2s{false};\n"
+               "        std::atomic<bool> voice_off{false}; // 사용자가 음성을 중단한 상태\n"),
+          ])
+
+          edit("main/render_task.cpp", [
+              ("// 부끄러운 볼. 어떤 얼굴을",
+               '''// 음성을 중단한 동안 오른쪽 위에 보이는 "마이크 꺼짐" 표시
+          void draw_voice_off_badge(RichCanvas& canvas, int x, int y)
+          {
+              const std::uint16_t white = canvas.color565(235, 235, 235);
+              const std::uint16_t black = canvas.color565(0, 0, 0);
+              const std::uint16_t red = canvas.color565(230, 110, 110);
+              canvas.begin_group(x, y, 26, 26);
+              canvas.fillRoundRect(x, y, 26, 26, 5, black);
+              canvas.drawRoundRect(x, y, 26, 26, 5, red);
+              canvas.fillRoundRect(x + 10, y + 4, 7, 11, 3, white);
+              canvas.fillRect(x + 7, y + 16, 13, 2, white);
+              canvas.fillRect(x + 12, y + 18, 3, 4, white);
+              canvas.fillTriangle(x + 4, y + 4, x + 7, y + 4, x + 22, y + 22, red);
+              canvas.fillTriangle(x + 4, y + 4, x + 19, y + 22, x + 22, y + 22, red);
+              canvas.end_group();
+          }
+
+          // 부끄러운 볼. 어떤 얼굴을'''),
+              ("        // Battery gauge overlay. Live from SharedState.\n",
+               "        if (state->conv.voice_off.load(std::memory_order_relaxed)) draw_voice_off_badge(canvas, canvas_w - 32, 6);\n\n"
+               "        // Battery gauge overlay. Live from SharedState.\n"),
+          ])
+
+          edit("main/demo_loop.cpp", [
+              ("                               (!conv_active || conv_idle) && !audio_streaming &&\n",
+               "                               (!conv_active || conv_idle || voice_off) && !audio_streaming &&\n"),
+              ("                               /*move_head=*/!external_servo_control)) {\n",
+               "                               // 음성 중단 중에는 모터 소리가 말소리로 들리지 않게 고개는 두고 얼굴만 바꾼다.\n"
+               "                               /*move_head=*/!external_servo_control && !voice_off)) {\n"),
+              ("        // 손 인식: 조용히 듣고 있을 때만",
+               "        const bool voice_off = g_state->conv.voice_off.load(std::memory_order_relaxed);\n"
+               "        // 손 인식: 조용히 듣고 있을 때만"),
+          ])
+
+          src = open("main/conversation_task.cpp", encoding="utf-8").read()
+          found = re.findall(r'set_balloon_text\("(\S+) 하고 불러줘"', src)
+          if len(found) != 1:
+              sys.exit("대기모드 말풍선을 찾지 못했습니다")
+          CALL = found[0]
+          INC = "#include <wifi_config_service/news_api.hpp>\n"
+          edit("main/conversation_task.cpp", [
+              (INC, INC + "#include <wifi_config_service/listen_store.hpp>\n"),
+              ("conv::ToolDefinition make_go_to_sleep_tool()\n{",
+               'conv::ToolDefinition make_voice_off_tool()\n{\n'
+               '    return conv::ToolDefinition{\n'
+               '        .name = "voice_off",\n'
+               '        .description = "음성 대화를 중단하고 OpenAI 연결을 끊는다. 사용자가 음성을 중단해 달라, 음성을 꺼 달라, 통신을 끊어 달라고 할 때만 호출한다. "\n'
+               '                       "지금 하는 말만 멈추라는 뜻이면 호출하지 않는다.",\n'
+               '        .parameters_json = R"({"type":"object","properties":{)"\n'
+               '                           R"("complete":{"type":"boolean","description":"완전히 꺼 달라, 마이크도 꺼 달라고 했을 때만 true"}},)"\n'
+               '                           R"("required":["complete"]})",\n'
+               '    };\n}\n\nconv::ToolDefinition make_go_to_sleep_tool()\n{'),
+              ("            cfg.tools.push_back(make_go_to_sleep_tool());\n",
+               "            cfg.tools.push_back(make_go_to_sleep_tool());\n"
+               "            cfg.tools.push_back(make_voice_off_tool());\n"
+               '            cfg.instructions += "\\n사용자가 음성을 중단하거나 꺼 달라고 하면 반드시 voice_off 도구를 호출하고, 그 다음 결과에 적힌 다시 켜는 방법을 "\n'
+               '                                "한 문장으로 짧게 알려줘. 도구를 호출하지 않고 말로만 중단한다고 하지 마.";\n'),
+              # 전원을 켰을 때와 BLE 소리 재생이 끝났을 때도 중단 상태를 지킨다.
+              ("        if (!connect()) {\n            ESP_LOGE(kTag, \"initial connect failed; conversation disabled\");\n",
+               "        if (listen::mode() != listen::Mode::On) {\n"
+               "            enter_sleep(/*stop_client=*/false);\n"
+               "        } else if (!connect()) {\n            ESP_LOGE(kTag, \"initial connect failed; conversation disabled\");\n"),
+              ("                if (!connect()) {\n                    ESP_LOGW(kTag, \"reconnect after audio stream failed; retrying in 5 s\");\n",
+               "                if (listen::mode() != listen::Mode::On) {\n"
+               "                    enter_sleep();\n"
+               "                } else if (!connect()) {\n                    ESP_LOGW(kTag, \"reconnect after audio stream failed; retrying in 5 s\");\n"),
+              ("    void service_state()\n    {\n",
+               '''    // 설정 페이지에서 고른 음성 상태를 적용한다. 말하는 중이면 끝날 때까지 기다린다.
+              bool apply_listen_request()
+              {
+                  if (local_ != Local::Listening && local_ != Local::Sleeping && local_ != Local::Init) return false;
+                  const int want = listen::g_request.exchange(-1, std::memory_order_acq_rel);
+                  if (want < 0) return false;
+                  const auto mode = static_cast<listen::Mode>(want);
+                  if (mode == listen::Mode::On) {
+                      if (local_ != Local::Sleeping) return false;
+                      wake_up("web");
+                      return true;
+                  }
+                  listen::set_mode(mode);
+                  if (local_ == Local::Sleeping) {
+                      M5.Mic.end();
+                      show_voice_off();
+                      start_sleep_mic();
+                  } else {
+                      enter_sleep();
+                  }
+                  return true;
+              }
+
+              void show_voice_off()
+              {
+                  state_.conv.voice_off.store(true, std::memory_order_relaxed);
+                  state_.face.expression.store(static_cast<int>(avatar::Expression::Neutral), std::memory_order_relaxed);
+                  state_.servo.target_pitch_deg.store(5.0f, std::memory_order_relaxed);
+                  voice_off_hint();
+              }
+
+              void voice_off_hint()
+              {
+                  state_.set_balloon_text(listen::mode() == listen::Mode::Word ? "음성을 켜줘 라고 말해줘" : "머리 가운데를 3초 눌러줘",
+                                          /*hold_ms=*/5000);
+              }
+
+              void service_state()
+              {
+                  if (apply_listen_request()) return;
+          '''),
+              ("        sleep_pending_ = false; // 인사 중에 만지면 잠들지 않는다\n",
+               "        sleep_pending_ = false; // 인사 중에 만지면 잠들지 않는다\n"
+               "        voice_off_pending_ = listen::Mode::On;\n"),
+              ("    void enter_sleep()\n    {\n",
+               "    void enter_sleep(bool stop_client = true)\n    {\n"
+               "        if (voice_off_pending_ != listen::Mode::On) listen::set_mode(voice_off_pending_);\n"
+               "        voice_off_pending_ = listen::Mode::On;\n"),
+              ("        client_->stop(); // 대화 연결을 완전히 끊는다\n",
+               "        if (stop_client) client_->stop(); // 대화 연결을 완전히 끊는다\n"
+               "        state_.conv.active.store(true, std::memory_order_relaxed);\n"),
+              ('''        state_.set_balloon_text("@CALL@ 하고 불러줘", /*hold_ms=*/5000);
+          '''.replace("@CALL@", CALL),
+               '''        if (listen::mode() != listen::Mode::On) {
+                      ESP_LOGI(kTag, "voice off (mode %d)", static_cast<int>(listen::mode()));
+                      show_voice_off();
+                  } else {
+                      state_.set_balloon_text("@CALL@ 하고 불러줘", /*hold_ms=*/5000);
+                  }
+          '''.replace("@CALL@", CALL)),
+              ("    void start_sleep_mic()\n    {\n",
+               "    void start_sleep_mic()\n    {\n"
+               "        sleep_since_ms_ = now_ms();\n"
+               "        if (listen::mode() == listen::Mode::Full) return; // 마이크도 켜지 않는다\n"),
+              ("    void service_sleep()\n    {\n",
+               '''    // 음성 중단 중: 쓰다듬기로 켜지지 않게, 머리 가운데를 3초 이어서 눌러야 켠다.
+              bool held_to_turn_on()
+              {
+                  const std::uint32_t now = now_ms();
+                  if (now - hold_poll_ms_ < 50) return false;
+                  hold_poll_ms_ = now;
+                  if (touch_ == nullptr || touch_->read().middle() < 2) {
+                      hold_since_ms_ = 0;
+                      return false;
+                  }
+                  if (hold_since_ms_ == 0) hold_since_ms_ = now;
+                  return now - hold_since_ms_ >= 3000;
+              }
+
+              void service_sleep()
+              {
+                  if (listen::mode() != listen::Mode::On) {
+                      if (held_to_turn_on()) {
+                          hold_since_ms_ = 0;
+                          wake_up("hold");
+                          return;
+                      }
+                      // 화면을 누르면 다시 켜는 방법을 알려준다.
+                      if (state_.barge_in_request.exchange(false, std::memory_order_relaxed)) voice_off_hint();
+                      if (listen::mode() == listen::Mode::Full) {
+                          vTaskDelay(pdMS_TO_TICKS(20));
+                          return;
+                      }
+                  } else
+          '''),
+              ("            if (wake::is_wake_name(heard)) {\n                wake_up(\"name\");\n                return;\n            }\n",
+               '''            if (listen::is_turn_on(heard)) {
+                          wake_up("voice on");
+                          return;
+                      }
+                      if (wake::is_wake_name(heard)) {
+                          if (listen::mode() == listen::Mode::On) {
+                              wake_up("name");
+                              return;
+                          }
+                          voice_off_hint(); // 이름만 불러서는 켜지지 않는다
+                      }
+          '''),
+              ('''        ESP_LOGI(kTag, "waking up (%s)", why);
+          ''',
+               '''        ESP_LOGI(kTag, "waking up (%s)", why);
+                  const bool was_off = listen::mode() != listen::Mode::On;
+                  listen::set_mode(listen::Mode::On);
+                  state_.conv.voice_off.store(false, std::memory_order_relaxed);
+          '''),
+              ('        state_.set_balloon_text("네! 일어났어요", /*hold_ms=*/2500);\n',
+               '        state_.set_balloon_text(was_off ? "음성을 켰어요!" : "네! 일어났어요", /*hold_ms=*/2500);\n'),
+              # 음성 중단 중의 알림은 소리와 말풍선으로만 한다.
+              ("        if (provider_ == config::Provider::OpenAi) {\n            announce_ +=",
+               "        const bool voice_off = from == Local::Sleeping && listen::mode() != listen::Mode::On;\n"
+               "        if (provider_ == config::Provider::OpenAi && !voice_off) {\n            announce_ +="),
+              ("            if (announce_.empty()) {\n                start_sleep_mic();\n",
+               "            if (voice_off || announce_.empty()) {\n                start_sleep_mic();\n"),
+              ('        } else if (call.name == "go_to_sleep") {\n',
+               '''        } else if (call.name == "voice_off") {
+                      cJSON* root = cJSON_Parse(call.arguments_json.c_str());
+                      const bool complete = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "complete"));
+                      cJSON_Delete(root);
+                      voice_off_pending_ = complete ? listen::Mode::Full : listen::Mode::Word;
+                      sleep_pending_ = true;
+                      result = complete ? R"({"ok":true,"note":"이 말이 끝나면 완전히 꺼진다. 다시 켜려면 머리 가운데를 3초 누르면 된다"})"
+                                        : R"({"ok":true,"note":"이 말이 끝나면 음성이 중단된다. 다시 켜려면 '음성을 켜줘'라고 말하면 된다"})";
+                  } else if (call.name == "go_to_sleep") {
+          '''),
+              ("    bool sleep_pending_{false}; // 인사가 끝나면 대기모드로\n",
+               "    bool sleep_pending_{false}; // 인사가 끝나면 대기모드로\n"
+               "    listen::Mode voice_off_pending_{listen::Mode::On}; // 인사가 끝나면 음성을 중단\n"
+               "    std::uint32_t hold_since_ms_{0}, hold_poll_ms_{0};\n"),
+          ])
+          print("음성 켜기/중단 적용 완료")
+          PYEOF
+          python3 /tmp/patch_listen.py
+          cat > /tmp/patch_model.py <<'PYEOF'
+          import sys
+
+          def edit(path, pairs):
+              s = open(path, encoding="utf-8").read()
+              for old, new in pairs:
+                  if s.count(old) != 1:
+                      sys.exit(f"{path}: 바꿀 위치를 찾지 못했습니다: {old[:60]!r} ({s.count(old)})")
+                  s = s.replace(old, new)
+              open(path, "w", encoding="utf-8").write(s)
+
+          # gpt-realtime 은 2027-01-20, whisper-1 은 2027-02-26 에 종료된다.
+          # 새 모델은 한 번의 응답에 "준비하는 말"과 "답"을 나눠 보낼 수 있으므로,
+          # 소리가 끝났다는 신호는 응답 전체가 끝났을 때 한 번만 올린다.
+          edit("components/conversation/openai_realtime_client.cpp", [
+              ('''        if (!config_.model.empty()) {
+                      cJSON_AddStringToObject(session, "model", config_.model.c_str());
+                  }
+
+          ''', '''        // 모델은 접속 주소에서 이미 정했다. session.update 로는 바꿀 수 없다.
+
+          '''),
+              ('cJSON_AddStringToObject(tr, "model", "whisper-1");', 'cJSON_AddStringToObject(tr, "model", "gpt-transcribe");'),
+              ("        session_updated_ = false;\n        pending_tool_call_ = false;\n",
+               "        session_updated_ = false;\n        pending_tool_call_ = false;\n"
+               "        response_active_.store(false, std::memory_order_relaxed);\n"
+               "        create_deferred_ = false;\n        had_audio_ = false;\n        cancelled_.store(false, std::memory_order_relaxed);\n"),
+              ('''        // Server VAD does not auto-continue after a tool result — ask for it.
+          ''', '''        pending_tool_call_ = false;
+                  // 도구를 부른 응답이 아직 안 끝났으면, 끝난 뒤에 다음 답을 부탁한다 (response.done 에서).
+                  if (response_active_.load(std::memory_order_relaxed)) {
+                      create_deferred_ = true;
+                      return {};
+                  }
+                  // Server VAD does not auto-continue after a tool result — ask for it.
+          '''),
+              ('''            return tl::unexpected{ConversationError::SendFailed};
+                  }
+                  pending_tool_call_ = false;
+                  return {};
+          ''', '''            return tl::unexpected{ConversationError::SendFailed};
+                  }
+                  response_active_.store(true, std::memory_order_relaxed);
+                  return {};
+          '''),
+              ('''        if (response_active_.exchange(false, std::memory_order_relaxed)) {
+          ''', '''        create_deferred_ = false;
+                  cancelled_.store(true, std::memory_order_relaxed);
+                  if (response_active_.exchange(false, std::memory_order_relaxed)) {
+          '''),
+              ('''        } else if (std::strcmp(type, "response.created") == 0) {
+          ''', '''        } else if (std::strcmp(type, "response.created") == 0) {
+                      had_audio_ = false;
+                      cancelled_.store(false, std::memory_order_relaxed);
+          '''),
+              ('''                   std::strcmp(type, "response.audio.delta") == 0) { // GA / beta names
+          ''', '''                   std::strcmp(type, "response.audio.delta") == 0) { // GA / beta names
+                      had_audio_ = true;
+          '''),
+              ('''                   std::strcmp(type, "response.audio.done") == 0) {
+                      emit_simple(ConversationEventType::AssistantAudioDone);
+          ''', '''                   std::strcmp(type, "response.audio.done") == 0) {
+                      // 뒤에 답이 더 올 수 있다. response.done 에서 알린다.
+          '''),
+              ('''            response_active_.store(false, std::memory_order_relaxed);
+                      emit_simple(ConversationEventType::ResponseDone);
+                      if (!pending_tool_call_) {
+          ''', '''            bool more = false;
+                      {
+                          std::lock_guard lock{send_mutex_};
+                          response_active_.store(false, std::memory_order_relaxed);
+                          if (create_deferred_) {
+                              create_deferred_ = false;
+                              cJSON* next = cJSON_CreateObject();
+                              cJSON_AddStringToObject(next, "type", "response.create");
+                              more = send_json(next);
+                              cJSON_Delete(next);
+                              if (more) response_active_.store(true, std::memory_order_relaxed);
+                          }
+                      }
+                      if (had_audio_ && !cancelled_.load(std::memory_order_relaxed)) {
+                          emit_simple(ConversationEventType::AssistantAudioDone);
+                      }
+                      had_audio_ = false;
+                      emit_simple(ConversationEventType::ResponseDone);
+                      if (!pending_tool_call_ && !more) {
+          '''),
+              ("    bool pending_tool_call_{false};\n",
+               "    bool pending_tool_call_{false};\n"
+               "    bool create_deferred_{false};         // send_mutex_ 로 보호\n"
+               "    bool had_audio_{false};               // 이번 응답에 소리가 있었는지 (수신 태스크만 쓴다)\n"
+               "    std::atomic<bool> cancelled_{false};  // 사용자가 말을 끊은 응답\n"),
+          ])
+
+          edit("main/conversation_task.cpp", [
+              # 도구를 부르며 한 준비 말이 먼저 끝나도, 뒤따르는 답을 기다린다.
+              ("        log_playback_metrics();\n        enter_listening();\n    }\n\n    // Single-line summary",
+               '''        log_playback_metrics();
+                  if (follow_up_ && photo_call_id_.empty()) {
+                      pending_chunks_.clear();
+                      assistant_pcm_.clear();
+                      assistant_text_.clear();
+                      audio_complete_ = false;
+                      thinking_since_ms_ = now_ms();
+                      set_local(Local::Thinking);
+                      return;
+                  }
+                  enter_listening();
+              }
+
+              // Single-line summary'''),
+              ("    void enter_listening()\n    {\n        if (dancing_) return;\n",
+               "    void enter_listening()\n    {\n        if (dancing_) return;\n        follow_up_ = false;\n"),
+              ("    void submit_result(const std::string& call_id, const std::string& result)\n    {\n        tool_pending_ = true;\n",
+               "    void submit_result(const std::string& call_id, const std::string& result)\n    {\n        tool_pending_ = true;\n"
+               "        follow_up_ = provider_ == config::Provider::OpenAi;\n"),
+              ("        auto r = client_->submit_tool_result(call.call_id, result);\n",
+               "        follow_up_ = provider_ == config::Provider::OpenAi;\n"
+               "        auto r = client_->submit_tool_result(call.call_id, result);\n"),
+              ("            if (ev.tool_call) {\n                dispatch_tool(*ev.tool_call);\n",
+               "            if (ev.tool_call) {\n                carrier_open_ = true;\n                dispatch_tool(*ev.tool_call);\n"),
+              ("            if (tool_pending_) {\n                tool_pending_ = false;\n                thinking_since_ms_ = now_ms();\n",
+               "            if (carrier_open_) {\n                carrier_open_ = false; // 도구를 부른 응답이 끝났다. 답은 다음 응답에 온다\n"
+               "            } else {\n                follow_up_ = false;\n            }\n"
+               "            if (tool_pending_) {\n                tool_pending_ = false;\n                thinking_since_ms_ = now_ms();\n"),
+              ("        user_talking_ = false;\n        photo_call_id_.clear();\n",
+               "        user_talking_ = false;\n        follow_up_ = carrier_open_ = false;\n        photo_call_id_.clear();\n"),
+              ("    bool sleep_pending_{false}; // 인사가 끝나면 대기모드로\n",
+               "    bool sleep_pending_{false}; // 인사가 끝나면 대기모드로\n"
+               "    bool follow_up_{false};     // 도구 결과를 보냈고, 그에 대한 답이 아직 남았다\n"
+               "    bool carrier_open_{false};  // 도구를 부른 응답이 아직 끝나지 않았다\n"),
+              ("            cfg.tools.push_back(make_go_to_sleep_tool());\n",
+               "            cfg.tools.push_back(make_go_to_sleep_tool());\n"
+               '            cfg.instructions += "\\n바로 답할 수 있으면 준비하는 말 없이 바로 답해. 시간이 걸리는 도구를 쓸 때만 한마디 먼저 해.";\n'),
+          ])
+          print("새 대화 모델 적용 완료")
+          PYEOF
+          python3 /tmp/patch_model.py
 
       - name: 글꼴과 목소리 적용
         run: |
@@ -4625,6 +5134,7 @@ jobs:
           sed -i 's/"接続エラー"/"연결 오류"/; s/"はいはい？"/"네네?"/' main/conversation_task.cpp
           sed -i 's/"Wi-Fi: 切断中"/"Wi-Fi: 연결 끊김"/; s/"なでなで♡"/"쓰담쓰담~"/' main/demo_loop.cpp
           printf 'CONFIG_STACKCHAN_OPENAI_VOICE="%s"\n' "$VOICE" >> sdkconfig.defaults.local
+          printf 'CONFIG_STACKCHAN_OPENAI_REALTIME_MODEL="%s"\n' "$MODEL" >> sdkconfig.defaults.local
           # 카메라를 켜고, 안 쓰는 일본어 호출어 기능은 꺼서 메모리를 확보한다.
           printf 'CONFIG_STACKCHAN_CAMERA_ENABLED=%s\nCONFIG_STACKCHAN_ASR_ENABLED=n\n' "$CAMERA" >> sdkconfig.defaults.local
           # 로봇 화면의 FW 줄에서 어떤 빌드인지 알 수 있게 목소리와 빌드 번호를 적는다.
@@ -4639,6 +5149,7 @@ jobs:
           make set-target BOARD="$BOARD"
           make build BOARD="$BOARD"
           grep "CONFIG_STACKCHAN_OPENAI_VOICE=\"$VOICE\"" "build-$BOARD/sdkconfig"
+          grep "CONFIG_STACKCHAN_OPENAI_REALTIME_MODEL=\"$MODEL\"" "build-$BOARD/sdkconfig"
           if [ "$CAMERA" = y ]; then
             grep '^CONFIG_STACKCHAN_CAMERA_ENABLED=y' "build-$BOARD/sdkconfig"
           else
